@@ -4,3 +4,4 @@ __pycache__/
 *.so.*
 lib/
 fakecuda/tests/test_procaddress
+memprofiler/build/
