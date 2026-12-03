@@ -23,6 +23,7 @@ struct fake_event {
   struct fake_dim3 grid, block;
 };
 
+
 typedef void (*fake_callback)(const struct fake_event *e, void *user);
 
 int fake_register_callback(enum fake_event_type type, fake_callback fn, void *user);

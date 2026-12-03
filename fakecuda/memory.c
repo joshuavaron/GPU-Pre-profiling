@@ -54,7 +54,6 @@ int fake_mem_alloc(int device, size_t size, void **out) {
     track_add(*out, size, device);
     r = FAKE_MEM_OK;
   }
-  pthread_mutex_unlock(&mem_lock);
 
   struct fake_event e;
   memset(&e, 0, sizeof e);
@@ -67,6 +66,7 @@ int fake_mem_alloc(int device, size_t size, void **out) {
   e.ptr = *out;
   e.size = size;
   fire_callback(&e);
+  pthread_mutex_unlock(&mem_lock);
   return r;
 }
 
@@ -76,9 +76,10 @@ int fake_mem_free(void *ptr) {
   int device;
   pthread_mutex_lock(&mem_lock);
   int found = track_remove(ptr, 0, &size, &device);
-  pthread_mutex_unlock(&mem_lock);
-  if (!found) return FAKE_MEM_INVALID;
-  munmap(ptr, size);
+  if (!found) {
+    pthread_mutex_unlock(&mem_lock);
+    return FAKE_MEM_INVALID;
+  }
 
   struct fake_event e;
   memset(&e, 0, sizeof e);
@@ -88,6 +89,8 @@ int fake_mem_free(void *ptr) {
   e.ptr = ptr;
   e.size = size;
   fire_callback(&e);
+  pthread_mutex_unlock(&mem_lock);
+  munmap(ptr, size);
   return FAKE_MEM_OK;
 }
 
@@ -200,6 +203,10 @@ static CUresult fill(const char *api, CUdeviceptr dst, unsigned v, size_t elem, 
 }
 
 CUresult cuMemsetD8_v2(CUdeviceptr d, unsigned char v, size_t n) { return fill("cuMemsetD8", d, v, 1, n); }
+CUresult cuMemsetD8Async(CUdeviceptr d, unsigned char v, size_t n, CUstream s) {
+  (void)s;
+  return fill("cuMemsetD8Async", d, v, 1, n);
+}
 
 CUresult cuMemPrefetchAsync(CUdeviceptr p, size_t n, CUdevice dev, CUstream s) {
   (void)s;

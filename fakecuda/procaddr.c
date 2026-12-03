@@ -28,6 +28,10 @@
   X(cuGetExportTable, cuGetExportTable, 0)                                  \
   X(cuMemAlloc, cuMemAlloc_v2, 0)                                           \
   X(cuMemFree, cuMemFree_v2, 0)                                             \
+  X(cuMemHostAlloc, cuMemHostAlloc, 0)                                      \
+  X(cuMemAllocHost, cuMemAllocHost_v2, 3020)                                \
+  X(cuMemFreeHost, cuMemFreeHost, 0)                                        \
+  X(cuMemHostGetDevicePointer, cuMemHostGetDevicePointer_v2, 3020)          \
   X(cuMemGetInfo, cuMemGetInfo_v2, 0)                                       \
   X(cuModuleGetLoadingMode, cuModuleGetLoadingMode, 0)                      \
   X(cuModuleLoadData, cuModuleLoadData, 0)                                  \
@@ -79,6 +83,7 @@
   X(cuMemcpyDtoDAsync, cuMemcpyDtoDAsync_v2, 3020)                          \
   X(cuMemcpy2DAsync, cuMemcpy2DAsync_v2, 3020)                              \
   X(cuMemsetD8, cuMemsetD8_v2, 3020)                                        \
+  X(cuMemsetD8Async, cuMemsetD8Async, 0)                                    \
   X(cuMemPrefetchAsync, cuMemPrefetchAsync, 0)                              \
   X(cuMemPrefetchAsync, cuMemPrefetchAsync_v2, 12020)                       \
   X(cuPointerGetAttribute, cuPointerGetAttribute, 0)                        \

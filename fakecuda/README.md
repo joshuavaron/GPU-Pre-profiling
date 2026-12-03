@@ -14,6 +14,13 @@ Environment variables:
 - `FAKECUDA_LOG=1`: log emulated calls to stderr
 - `FAKECUDA_DARKAPI_TRAP=1`: trap stubs for unknown `cuGetExportTable` tables
 
+## Profiling MNIST
+
+```bash
+make
+FAKECUDA_PROFILERS=$PWD/plugins/libexample_counter.so ./run ../.venv/bin/python ../examples/mnist.py --model cnn
+```
+
 ## Files
 
 - `fakecuda.h`: shared declarations

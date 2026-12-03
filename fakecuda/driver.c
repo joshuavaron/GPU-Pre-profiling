@@ -166,6 +166,32 @@ CUresult cuMemFree_v2(CUdeviceptr dptr) {
   return r;
 }
 
+CUresult cuMemHostAlloc(void **pp, size_t size, unsigned int flags) {
+  if (!pp) return CUDA_ERROR_INVALID_VALUE;
+  CUresult r = mem_error(fake_host_alloc(size, pp));
+  FAKE_LOG("cuMemHostAlloc(%zu, flags=%#x) = %d  ptr=%p", size, flags, r, *pp);
+  return r;
+}
+
+CUresult cuMemAllocHost_v2(void **pp, size_t size) { return cuMemHostAlloc(pp, size, 0); }
+
+CUresult cuMemFreeHost(void *p) {
+  CUresult r = mem_error(fake_host_free(p));
+  FAKE_LOG("cuMemFreeHost(%p) = %d", p, r);
+  return r;
+}
+
+CUresult cuMemHostGetDevicePointer_v2(CUdeviceptr *dptr, void *p, unsigned int flags) {
+  int dev = 0;
+  CUresult r = CUDA_ERROR_INVALID_VALUE;
+  if (dptr && flags == 0 && fake_mem_lookup(p, &dev) && dev < 0) {
+    *dptr = (CUdeviceptr)p;
+    r = CUDA_SUCCESS;
+  }
+  FAKE_LOG("cuMemHostGetDevicePointer(%p) = %d", p, r);
+  return r;
+}
+
 CUresult cuMemGetInfo_v2(size_t *free, size_t *total) {
   *total = fake_devices[fake_current_device].totalGlobalMem;
   *free = *total - fake_mem_used(fake_current_device);
