@@ -74,28 +74,40 @@ full example.
 
 # occprof
 
-Records kernel launches and reports modeled SM occupancy per device and per
-kernel. Like memprof it is standalone: the caller (eventually fakecuda) reports
-each accepted launch. It lives in `occprof.{c,h}` and builds to
-`build/liboccprof.a`; `make` and `make test` cover both profilers.
+Tracks theoretical SM occupancy per kernel, per device. Like memprof it is a
+standalone state machine. The caller (eventually fakecuda) reports events:
+memprof sees alloc/free, and occprof sees a kernel begin and end. Each device
+keeps a registry of the kernels that ran on it, with each kernel's current,
+max and min occupancy. `make` builds `build/liboccprof.a`, and `make test`
+covers both profilers.
+
+occprof has three layers. Each one only uses the layers below it:
+
+| Layer | Files | Job |
+|---|---|---|
+| Calculations | `occprof_calc.{c,h}` | Theoretical occupancy of one launch, from the launch configuration and device limits, following CUDA's rules. Pure functions with no state. |
+| State machine | `occprof.{c,h}` | Begin/end events and per-device kernel registries. Queries and snapshots. |
+| Output | `occprof_report.{c,h}` | JSON and text reports, kernel ids, and demangling. Uses only the public snapshot API. |
 
 ```c
 #include "occprof.h"
+#include "occprof_report.h"
 
 occprof_device_limits lim[N];
 for (int i = 0; i < N; i++)
   occprof_limits_for_arch(prop[i].major, prop[i].minor, prop[i].multiProcessorCount, &lim[i]);
 occprof_t *o = occprof_create(N, lim);
 
-occprof_launch_desc d;
-occprof_launch_desc_init(&d);          // every function attribute starts as OCCPROF_UNKNOWN
-d.kernel = name;
-memcpy(d.grid, &grid, sizeof d.grid);  // dim3 -> unsigned[3]
-memcpy(d.block, &block, sizeof d.block);
-d.dynamic_smem = shmem;
-d.func.regs_per_thread = attr.numRegs; // fill in whatever is known
-d.func.static_smem = attr.sharedSizeBytes;
-occprof_launch(o, device, &d);
+occprof_launch_config c;
+occprof_launch_config_init(&c);        // every kernel attribute starts as OCCPROF_UNKNOWN
+memcpy(c.grid, &grid, sizeof c.grid);  // dim3 -> unsigned[3]
+memcpy(c.block, &block, sizeof c.block);
+c.dynamic_smem = shmem;
+c.func.regs_per_thread = attr.numRegs; // fill in whatever is known
+c.func.static_smem = attr.sharedSizeBytes;
+occprof_launch_id id = occprof_kernel_begin(o, device, module_path, mangled_name, &c);
+/* ... */
+occprof_kernel_end(o, id);             // when the launch is considered finished
 
 occprof_mark_incomplete(o, "cudaGraphLaunch");   // an unhooked launch path was used
 occprof_write_json(o, stdout);
@@ -103,21 +115,29 @@ occprof_write_text(o, stderr);
 occprof_destroy(o);
 ```
 
-`occprof_compute(&limits, &desc, &result)` runs the model for one launch
-without recording it. Link with `build/liboccprof.a -pthread`. All functions
-are thread-safe.
+Link with `build/liboccprof.a -pthread` (plus `-ldl` on Linux). The state
+machine and report functions are thread safe and treat a NULL profiler as a
+no-op. To calculate one launch without recording it, call
+`occprof_compute(&limits, &config, &result)` from `occprof_calc.h`. The
+result includes each of the five limits and the limiter.
 
-## The model
+## What it calculates
 
-Kernels never run under fakecuda, so occupancy is computed rather than measured.
+Kernels never run under fakecuda, so occprof calculates **theoretical
+occupancy**: the share of an SM's warp slots a kernel can fill, given its
+launch configuration and resource use.
 
-**Theoretical occupancy** follows the rules in CUDA's `cuda_occupancy.h` for
-sm_70 and later. Blocks per SM is the smallest of these limits:
+```
+theoretical occupancy = blocks per SM × warps per block ÷ max warps per SM
+```
+
+Blocks per SM is the smallest of five limits, following the rules in CUDA's
+`cuda_occupancy.h` for sm_70 and later:
 
 - **Warps:** max warps per SM ÷ warps per block.
-- **Registers:** registers are allocated per warp in 256-register units from one
-  of 4 SM sub-partitions. A block whose warps, rounded up to a multiple of 4,
-  would need more than `regsPerBlock` is rejected, as the hardware does.
+- **Registers:** registers are allocated per warp in 256-register units from
+  one of 4 SM sub-partitions. A block whose warps, rounded up to a multiple of
+  4, would need more than `regsPerBlock` is rejected, as the hardware does.
 - **Shared memory:** static + dynamic + the per-block reservation, rounded to
   the allocation unit. The SM's shared memory is the carveout the driver would
   configure: the kernel's carveout preference (or, without one, its cache
@@ -125,46 +145,93 @@ sm_70 and later. Blocks per SM is the smallest of these limits:
 - **Block slots:** max blocks per SM.
 - **Named barriers:** 2 per block slot, divided by the barriers each block uses.
 
-Thread block clusters are then placed per GPC, because a cluster's blocks must
-all be resident in one GPC. This can leave SMs idle (limiter `cluster`).
-Theoretical occupancy = resident blocks × warps per block ÷ (SMs × max warps
-per SM).
+The resource that sets the minimum is the launch's *limiter*; ties go to
+warps, then registers, shared memory, blocks, barriers.
 
-**Achieved occupancy (modeled)** assumes every block takes the same time, so
-the grid runs in `waves = ceil(blocks / resident blocks)` rounds, and
-achieved = blocks × warps per block ÷ (waves × SMs × max warps per SM). It
-averages over every SM for the kernel's whole duration; ncu's achieved
-occupancy covers active SM cycles only, so it ignores idle SMs.
+This is the same per-SM number that `cudaOccupancyMaxActiveBlocksPerMultiprocessor`
+and ncu's "Theoretical Occupancy" give. It doesn't depend on grid size, on how
+long the kernel runs, or on how thread block clusters are placed on the GPU.
+Cluster launches are checked for validity (shape, grid divisibility, size
+limits) but don't change the result.
 
-**Weighting:** means across launches are weighted by modeled SM-time,
-`sm_waves = waves × sm_count`. Launches are assumed not to overlap.
-
-**Missing inputs:** any function attribute can be `OCCPROF_UNKNOWN`. occprof
+**Missing inputs:** any kernel attribute can be `OCCPROF_UNKNOWN`. occprof
 then assumes the most permissive value, so the result is an upper bound, and
-counts the launch under that input. The report shows how many launches had
-every occupancy input, and lists the missing ones.
+counts the launch under that input, per kernel and in total. The report shows
+how many launches had every occupancy input and lists the missing ones.
 
-Launches CUDA would reject are counted as `invalid_args` instead: bad
+Launches CUDA would reject are not recorded. `occprof_kernel_begin` returns 0
+and counts them as `invalid_args`: bad
 dimensions, launch bounds, too many registers or too much shared memory, bad
-cluster shapes, and cooperative grids larger than one wave. Launches whose
-block or cluster can't fit at all count as `unschedulable_launches`.
+cluster shapes, and cooperative grids larger than the GPU can hold at once.
+Launches where one block can't fit on an SM count as `unschedulable_launches`.
 
 Device limits come from `occprof_limits_for_arch` (7.0, 7.5, 8.0, 8.6, 8.7,
 8.9, 9.0) or can be filled in by hand for other GPUs.
 
+## The state machine
+
+Each launch is a *begin* event followed by an *end* event, like an
+allocation and its free in memprof. `occprof_kernel_begin` calculates the
+launch's occupancy, records it under its kernel and returns a launch id.
+`occprof_kernel_end(id)` marks the launch finished. Ids are never reused.
+
+A kernel is identified by **(module, mangled name)**. The same name in two
+modules (two `.cubin`s or JIT-compiled variants) is treated as two kernels.
+`NULL` becomes `"(unknown)"` / `"(unnamed)"`. Each device has its own
+registry, so a kernel that runs on two GPUs appears once per device.
+
+For each kernel on each device occprof keeps:
+
+- **current:** the highest theoretical occupancy among the kernel's launches
+  that are running right now, or 0 when none are. When the highest one ends,
+  current drops to the next highest that is still running.
+- **max / min:** the highest and lowest occupancy over all launches so far.
+  These don't change when a launch ends.
+- **launches, running**, the **limiter** of the most recent launch, the
+  number of launches with complete inputs, and launches missing each input.
+
+Each device also counts its launches and running launches. The summary has
+totals and anomalies. There is no device-wide occupancy figure: occupancy
+belongs to a kernel's launch, and the theoretical number doesn't say how
+concurrent kernels share an SM. Achieved occupancy isn't modeled yet. It
+would use the same begin/end events.
+
+Up to 1024 kernels are kept per device. Launches of further kernels still
+count toward the device's launches and running launches, as
+`untracked_kernel_launches`.
+
+**Anomalies** are counted and otherwise ignored:
+
+- `invalid_args`: bad device or config, or a launch CUDA would reject.
+- `unschedulable_launches`: one block can't fit on an SM.
+- `unknown_ends`: an end for an id that isn't running, either because it was
+  never issued or was already ended.
+- `internal_errors`: out of memory. This also marks the report incomplete.
+
+**Incomplete runs:** `occprof_mark_incomplete(reason)` works as in memprof.
+
+**Queries:** `occprof_get_summary`, `occprof_get_device_stats`,
+`occprof_get_device_limits`, `occprof_get_kernel_stats` (by index, in
+first-seen order) and `occprof_get_incomplete_reason`.
+`occprof_snapshot_take` copies the whole state under a single lock. Strings in
+the stats and snapshots belong to the profiler and stay valid until
+`occprof_destroy`.
+
 ## What fakecuda needs to provide
 
-For the theoretical numbers to be exact, each launch needs everything below.
-Nothing here requires a GPU, but most of it isn't captured by fakecuda yet.
+For the results to be exact, each launch needs everything below. Nothing here
+requires a GPU, but most of it isn't captured by fakecuda yet.
 
 ### Per launch
 
 | Input | Source in CUDA | fakecuda today |
 |---|---|---|
-| Kernel name | registration (`__cudaRegisterFunction`) | ✅ provided |
+| Mangled kernel name | registration (`__cudaRegisterFunction`, `deviceFun`) | ✅ stored at registration (`struct reg` `.name` in `launch.c`); pass it, not the demangled name used for logging |
+| Module | the fatbinary the kernel was registered from (`__cudaRegisterFatBinary`), or the `CUmodule` in the driver API | ❌ not tracked; pass a path or a stable label per fatbinary |
+| End of a launch | kernels never run, so fakecuda must choose a point: e.g. the next sync on the launch's stream or device, or immediately after begin | ❌ no notion of completion. Without ends, `current` stays at the highest occupancy launched |
 | Grid, block, dynamic shared memory | launch arguments | ✅ provided (runtime-API launches only) |
 | Cooperative flag | `cudaLaunchCooperativeKernel`, or `cudaLaunchAttributeCooperative` | ⚠️ the API is distinct; the `cudaLaunchKernelExC` attribute is ignored |
-| Cluster dimensions | `cudaLaunchAttributeClusterDimension` in `cudaLaunchKernelExC`, or compile-time `__cluster_dims__` in the cubin | ❌ launch attributes are ignored |
+| Cluster dimensions (validation only) | `cudaLaunchAttributeClusterDimension` in `cudaLaunchKernelExC`, or compile-time `__cluster_dims__` in the cubin | ❌ launch attributes are ignored |
 | Launches through the driver API (Triton, NVRTC, cuBLAS/cuDNN internals) | `cuModuleLoadData` / `cuModuleGetFunction` / `cuLaunchKernel(Ex)` | ❌ not implemented; until it is, call `occprof_mark_incomplete` |
 | Launches inside CUDA graphs | stream capture, `cudaGraphAddKernelNode`, `cudaGraphLaunch` | ❌ stubs only; until then, call `occprof_mark_incomplete` |
 
@@ -206,61 +273,52 @@ never had the attribute set, not `OCCPROF_UNKNOWN`.
 |---|---|---|
 | Compute capability, SM count, per-SM and per-block limits | `cudaDeviceProp` → `occprof_limits_for_arch` | ✅ emulates an H200 (9.0, 132 SMs) |
 | Supported carveout sizes, register and shared memory granularity, reserved shared memory | CUDA Programming Guide per architecture; built into `occprof_limits_for_arch` | ✅ via the preset |
-| GPC layout (SMs per GPC) | Not in `cudaDeviceProp`, and it varies from chip to chip because of floorsweeping. Measure it on the real target GPU (for example, by probing `cudaOccupancyMaxActiveClusters` with different cluster sizes) and give it to fakecuda as configuration. | ❌ needed only for cluster launches |
-| Effective SM count under MIG or MPS | the MIG instance's `cudaDeviceProp`; `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` | ❌ fakecuda would need to emulate both |
-
-### Not covered: timing
-
-Durations aren't needed for theoretical occupancy. The modeled achieved
-occupancy and the SM-time weighting still assume equal-length blocks and no
-overlap between kernels. Making those accurate needs kernel durations (from a
-calibration table measured on real hardware, or a cost model), which fakecuda
-can pass along but can't produce.
-
-## What it tracks
-
-- **Per device, per kernel name and in total:** launches, blocks, SM-time,
-  weighted mean achieved and theoretical occupancy, min/max achieved, launches
-  by limiter, launches with complete inputs, and launches missing each input.
-  Up to 1024 kernel names are stored; launches of later names still count
-  toward device totals (`untracked_kernel_launches`).
-- **Incomplete runs:** `occprof_mark_incomplete`, as in memprof.
-- **Anomalies:** `invalid_args` and `unschedulable_launches`, counted and
-  otherwise ignored.
 
 ## Report formats
 
-`occprof_write_text`:
+`occprof_write_text` lists each device's kernels by launch count (top 20 per
+device). Modules are shown by basename and names are demangled:
 
 ```
-occprof: 3 devices, 12 launches, achieved 33.3%, theoretical 35.3%  [INCOMPLETE: some launches not seen]
-  (modeled; means weighted by SM-time; inputs complete for 10 of 12 launches, the rest are upper bounds)
-  device    cc   launches          blocks  achieved  theoretical      min      max  limited by warps/regs/smem/blocks/barriers/cluster
-       0   9.0          4           56800     31.3%        31.5%     5.9%    37.3%  0/0/4/0/0/0
-       1   9.0          4            8212     78.3%       100.0%     3.8%    97.0%  4/0/0/0/0/0
-       2   9.0          4             656      6.6%        31.2%     0.8%    12.5%  0/0/2/2/0/0
-  kernels by SM-time (top 6 of 6):
-     sm-time   launches  achieved  theoretical  exact  limiter        name
-       74.4%          2     37.3%        37.5%    yes  shared_memory  void gemm_kernel<float, 128, 128>(...)
-       17.8%          2      5.9%         6.2%    yes  shared_memory  softmax_kernel
-        4.4%          2     97.0%       100.0%    yes  warps          void elementwise_add<float>(...)
-        1.1%          2     12.5%        12.5%    yes  shared_memory  flash_attention_fwd
-        1.1%          2      3.8%       100.0%    yes  warps          layer_norm_kernel
-        1.1%          2      0.8%        50.0%     no  blocks         (unnamed)
-  missing inputs (upper bounds), launches: registers (2), static_smem (2), barriers (2), carveout (2)
-  unchecked limits, launches: max_threads_per_block (2), max_dynamic_smem (2)
+occprof: 2 devices, 13 launches, 1 running  [INCOMPLETE: some launches not seen]
+  (theoretical occupancy per SM; current = highest among running launches;
+   inputs complete for 12 of 13 launches, the rest are upper bounds)
+  device 0 (cc 9.0, 132 SMs): 7 launches, 1 running, 3 kernels
+    id           launches  running  current      max      min  last limiter   kernel
+    k-a1809831          5        0        -    50.0%    25.0%  registers      kernels.cubin: void gemm<128>(float const*, float const*, float*, int)
+    k-e079fa63          1        0        -    50.0%    50.0%  shared_memory  kernels.cubin: softmax(float*, int)
+    k-49d99379          1        1    75.0%    75.0%    75.0%  registers      extra.cubin: vector_add
+  device 1 (cc 9.0, 132 SMs): 6 launches, 0 running, 2 kernels
+    id           launches  running  current      max      min  last limiter   kernel
+    k-a1809831          5        0        -    50.0%    25.0%  registers      kernels.cubin: void gemm<128>(float const*, float const*, float*, int)
+    k-e079fa63          1        0        -    50.0%    50.0%  shared_memory  kernels.cubin: softmax(float*, int)
+  missing inputs (upper bounds), launches: static_smem (1)
   incomplete: cudaGraphLaunch (x1)
-  anomalies: 1 invalid args, 0 unschedulable launches
+  anomalies: none
 ```
 
-In this example, `softmax_kernel` asks for an L1 cache preference, which
-shrinks the carveout to 8 KiB: one block per SM. The `(unnamed)` launch has
-only what fakecuda can describe today, so its 50% is an upper bound.
+`current` is `-` when the kernel has nothing running. The **id** is `k-`
+followed by 8 hex digits, hashed from module and mangled name
+(`occprof_kernel_id`). It is stable across runs and devices, so the same
+kernel has the same id in every report. To see which kernel an id refers to,
+look it up in the JSON.
 
-`occprof_write_json` (`format_version` 2) has the same data, with occupancies
-as fractions (`null` when there were no launches) and kernels sorted by
-SM-time. The top-level keys are `format_version`, `complete`, `num_devices`,
-`total`, `devices[]`, `kernels[]`, `untracked_kernel_launches`,
-`incomplete_reasons[]`, `incomplete_reasons_dropped` and `anomalies`. Each
-stats object includes `limiters`, `exact_launches` and `missing_inputs`. Run
+`occprof_write_json` (`format_version` 4) has every kernel, with full names
+and occupancies as fractions. Top-level keys: `format_version`, `complete`,
+`num_devices`, `launches`, `running`, `exact_launches`, `missing_inputs`,
+`devices[]`, `incomplete_reasons[]`, `incomplete_reasons_dropped`, `anomalies`.
+Each device has `device`, `compute_capability`, `sm_count`,
+`max_warps_per_sm`, `launches`, `running`, `untracked_kernel_launches`, and
+`kernels[]`. Each kernel has `id`, `module`, `name` (mangled),
+`display_name` (demangled, or the name itself if it isn't mangled),
+`launches`, `running`, `current_occupancy`, `max_occupancy`,
+`min_occupancy`, `last_limiter`, `exact_launches` and `missing_inputs`. Run
 `make test` and look at `build/example_occ_report.json` for a full example.
+
+`occprof_write_json_snapshot` and `occprof_write_text_snapshot` format a
+snapshot you already took.
+
+**Demangling** (`occprof_demangle`) uses the C++ runtime's
+`__cxa_demangle`, found with `dlsym`. It is already loaded in any C++ program;
+otherwise occprof tries `libstdc++.so.6` or `libc++abi`. If none is
+available, reports show mangled names.
