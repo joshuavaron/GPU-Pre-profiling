@@ -4,8 +4,8 @@ CUDART ?= $(SP)/cuda_runtime/lib/libcudart.so.12
 CUBLAS_LIB ?= $(SP)/cublas/lib
 PYTHON ?= ../.venv/bin/python
 SRCS = device.c runtime.c driver.c nvml.c memory.c launch.c stream.c stubs.c runtime_stubs.c \
-       darkapi.c procaddr.c events.c
-TESTS = tests/test_darkapi tests/test_sgemm
+       darkapi.c procaddr.c events.c nolog.c
+TESTS = tests/test_darkapi tests/test_sgemm tests/test_nolog
 
 all: libfakecuda.so lib/libnvidia-ml.so.1 plugins
 
@@ -27,6 +27,9 @@ lib/libnvidia-ml.so.1:
 tests/test_darkapi: tests/test_darkapi.c
 	gcc -O2 -Wall -o $@ $< -ldl
 
+tests/test_nolog: tests/test_nolog.c
+	gcc -O2 -Wall -o $@ $<
+
 tests/test_sgemm: tests/test_sgemm.c
 	gcc -O2 -Wall $(CUDA_INC) -o $@ $< $(CUBLAS_LIB)/libcublas.so.12 $(CUDART) \
 	  -Wl,-rpath,$(abspath $(CUBLAS_LIB)):$(abspath $(dir $(CUDART)))
@@ -34,6 +37,7 @@ tests/test_sgemm: tests/test_sgemm.c
 test: all $(TESTS)
 	./run ./tests/test_darkapi
 	./run ./tests/test_sgemm
+	FAKECUDA_NOLOG='*.log' ./run ./tests/test_nolog
 	./run $(PYTHON) tests/test_matmul.py
 	./run $(PYTHON) demo.py
 

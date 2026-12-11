@@ -5,3 +5,6 @@ FAKECUDA_1 {
   global: cu[A-Z]*; nvml*; fake_register_callback;
   local: *;
 };
+GLIBC_2.2.5 {
+  global: write; pwrite; pwrite64; writev;
+};

@@ -8,3 +8,4 @@ fakecuda/tests/test_sgemm
 
 # Local project context distilled from chats (not for commit)
 PROJECT_CONTEXT.md
+fakecuda/tests/test_nolog
